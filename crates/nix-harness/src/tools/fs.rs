@@ -1,11 +1,12 @@
 use crate::llm::ToolDef;
-use crate::policy::resolve_workspace_path;
+use crate::policy::{
+    read_workspace_file_capped, resolve_workspace_path, write_workspace_file_nofollow,
+};
+use crate::sandbox::SandboxExecOptions;
 use crate::tools::{ToolContext, ToolOutput};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::fs;
-use std::process::Stdio;
-use tokio::process::Command;
 use walkdir::WalkDir;
 
 const IGNORED_DIRS: &[&str] = &[".git", "target", ".nix-harness", "node_modules", ".direnv"];
@@ -90,13 +91,9 @@ pub fn run_read_file(ctx: &ToolContext<'_>, args: &Value) -> ToolOutput {
     let Some(raw_path) = args.get("path").and_then(Value::as_str) else {
         return ToolOutput::err("Missing required string parameter 'path'");
     };
-    let path = match resolve_workspace_path(ctx.workspace, raw_path) {
-        Ok(p) => p,
-        Err(e) => return ToolOutput::err(format!("{e}")),
-    };
-    let content = match fs::read_to_string(&path) {
+    let content = match read_workspace_file_capped(ctx.workspace, raw_path) {
         Ok(c) => c,
-        Err(e) => return ToolOutput::err(format!("Failed to read '{}': {e}", raw_path)),
+        Err(e) => return ToolOutput::err(format!("{e}")),
     };
 
     let lines: Vec<&str> = content.lines().collect();
@@ -130,16 +127,7 @@ pub fn run_write_file(ctx: &ToolContext<'_>, args: &Value) -> ToolOutput {
     let Some(content) = args.get("content").and_then(Value::as_str) else {
         return ToolOutput::err("Missing required string parameter 'content'");
     };
-    let path = match resolve_workspace_path(ctx.workspace, raw_path) {
-        Ok(p) => p,
-        Err(e) => return ToolOutput::err(format!("{e}")),
-    };
-    if let Some(parent) = path.parent() {
-        if let Err(e) = fs::create_dir_all(parent) {
-            return ToolOutput::err(format!("Failed to create parent dirs: {e}"));
-        }
-    }
-    match fs::write(&path, content) {
+    match write_workspace_file_nofollow(ctx.workspace, raw_path, content) {
         Ok(()) => ToolOutput::ok(format!("Wrote {} bytes to {raw_path}", content.len())),
         Err(e) => ToolOutput::err(format!("Failed to write '{raw_path}': {e}")),
     }
@@ -164,13 +152,9 @@ pub fn run_edit_file(ctx: &ToolContext<'_>, args: &Value) -> ToolOutput {
         return ToolOutput::err("'target' cannot be empty");
     }
 
-    let path = match resolve_workspace_path(ctx.workspace, raw_path) {
-        Ok(p) => p,
-        Err(e) => return ToolOutput::err(format!("{e}")),
-    };
-    let existing = match fs::read_to_string(&path) {
+    let existing = match read_workspace_file_capped(ctx.workspace, raw_path) {
         Ok(c) => c,
-        Err(e) => return ToolOutput::err(format!("Failed to read '{raw_path}': {e}")),
+        Err(e) => return ToolOutput::err(format!("{e}")),
     };
 
     let count = existing.matches(target).count();
@@ -188,7 +172,7 @@ pub fn run_edit_file(ctx: &ToolContext<'_>, args: &Value) -> ToolOutput {
     } else {
         existing.replacen(target, replacement, 1)
     };
-    match fs::write(&path, updated) {
+    match write_workspace_file_nofollow(ctx.workspace, raw_path, &updated) {
         Ok(()) => ToolOutput::ok(format!(
             "Applied {} replacement(s) in {raw_path}",
             if replace_all { count } else { 1 }
@@ -304,34 +288,28 @@ pub fn run_search_files(ctx: &ToolContext<'_>, args: &Value) -> ToolOutput {
     })
 }
 
+/// Run git status and diff strictly INSIDE the isolated sandbox (never on the host!) with
+/// dangerous git config hooks (`fsmonitor`, `diff.external`, `textconv`) explicitly disabled.
 pub async fn run_workspace_diff(ctx: &ToolContext<'_>) -> ToolOutput {
-    let status = Command::new("git")
-        .args(["status", "--short"])
-        .current_dir(ctx.workspace)
-        .stdin(Stdio::null())
-        .output()
-        .await;
-    let diff = Command::new("git")
-        .args(["diff"])
-        .current_dir(ctx.workspace)
-        .stdin(Stdio::null())
-        .output()
-        .await;
+    let (path_prepend, guest_env) = ctx.nix.snapshot_env().await;
+    let cmd = "git -c safe.directory=/workspace -c core.fsmonitor=false -c core.hooksPath=/dev/null -c diff.external= --no-pager status --short && printf '\\n--- git diff ---\\n' && git -c safe.directory=/workspace -c core.fsmonitor=false -c core.hooksPath=/dev/null -c diff.external= --no-pager diff --no-ext-diff --no-textconv";
+    let opts = SandboxExecOptions {
+        command: cmd.to_string(),
+        cwd: Some("/workspace".to_string()),
+        env: guest_env,
+        path_prepend,
+        timeout_ms: 30_000,
+        max_output_bytes: 32 * 1024,
+    };
 
-    match (status, diff) {
-        (Ok(st), Ok(df)) if st.status.success() && df.status.success() => {
-            let st_txt = String::from_utf8_lossy(&st.stdout);
-            let mut df_txt = String::from_utf8_lossy(&df.stdout).into_owned();
-            if df_txt.len() > 32 * 1024 {
-                df_txt.truncate(32 * 1024);
-                df_txt.push_str("\n...[diff truncated]");
-            }
-            ToolOutput::ok(format!("--- git status ---\n{st_txt}\n--- git diff ---\n{df_txt}"))
+    match ctx.sandbox.exec(opts).await {
+        Ok(res) if res.exit_code == 0 => {
+            ToolOutput::ok(format!("--- git status ---\n{}", res.stdout))
         }
-        (Ok(st), _) => ToolOutput::err(format!(
-            "Workspace is not a git repository or git failed: {}",
-            String::from_utf8_lossy(&st.stderr)
+        Ok(res) => ToolOutput::err(format!(
+            "Workspace is not a git repository or git failed (exit {}): {}",
+            res.exit_code, res.stderr
         )),
-        (Err(e), _) => ToolOutput::err(format!("Failed to invoke git: {e}")),
+        Err(e) => ToolOutput::err(format!("Failed to run sandboxed workspace_diff: {e:#}")),
     }
 }

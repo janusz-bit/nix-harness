@@ -86,14 +86,14 @@ let
 
     /bin/busybox hostname "$HOSTNAME_VAL"
 
-    # Mount host /nix/store strictly READ-ONLY over virtiofs
-    if ! /bin/busybox mount -t virtiofs -o ro nixstore /nix/store; then
+    # Mount host /nix/store strictly READ-ONLY (nosuid, nodev) over virtiofs
+    if ! /bin/busybox mount -t virtiofs -o ro,nosuid,nodev nixstore /nix/store; then
       echo "[nix-harness-init] FATAL: failed to mount virtiofs nixstore -> /nix/store"
       /bin/busybox poweroff -f
     fi
 
-    # Mount workspace READ-WRITE over virtiofs
-    if ! /bin/busybox mount -t virtiofs -o rw workspace /workspace; then
+    # Mount workspace READ-WRITE (nosuid, nodev) over virtiofs
+    if ! /bin/busybox mount -t virtiofs -o rw,nosuid,nodev workspace /workspace; then
       echo "[nix-harness-init] FATAL: failed to mount virtiofs workspace -> /workspace"
       /bin/busybox poweroff -f
     fi
@@ -101,7 +101,7 @@ let
     # Optional RO mount for development host-built guest binary
     if [ "$MOUNT_RUNTIME" = "1" ]; then
       /bin/busybox mkdir -p /run/nix-harness-bin
-      /bin/busybox mount -t virtiofs -o ro runtime /run/nix-harness-bin || true
+      /bin/busybox mount -t virtiofs -o ro,nosuid,nodev runtime /run/nix-harness-bin || true
     fi
 
     # Standard POSIX entrypoints (/bin/sh and /usr/bin/env) pointing to Nix store tools

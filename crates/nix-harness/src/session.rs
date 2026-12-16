@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -73,6 +74,7 @@ impl SessionRecorder {
     pub fn create(sessions_dir: &Path) -> Result<Self> {
         fs::create_dir_all(sessions_dir)
             .with_context(|| format!("creating sessions dir {}", sessions_dir.display()))?;
+        let _ = fs::set_permissions(sessions_dir, fs::Permissions::from_mode(0o700));
         let id = format!(
             "{}-{}",
             Utc::now().format("%Y%m%d-%H%M%S"),
@@ -100,6 +102,7 @@ impl SessionRecorder {
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o600)
             .open(&self.path)
             .with_context(|| format!("opening session transcript {}", self.path.display()))?;
         f.write_all(line.as_bytes())?;

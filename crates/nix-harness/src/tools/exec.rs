@@ -1,4 +1,5 @@
 use crate::llm::ToolDef;
+use crate::policy::validate_guest_cwd;
 use crate::sandbox::SandboxExecOptions;
 use crate::tools::{ToolContext, ToolOutput};
 use serde_json::{json, Value};
@@ -33,16 +34,10 @@ pub async fn run_exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOutput {
         return ToolOutput::err("Missing required string parameter 'command'");
     };
 
-    let cwd = args.get("cwd").and_then(Value::as_str).map(|c| {
-        let trimmed = c.trim();
-        if trimmed.is_empty() || trimmed == "." {
-            "/workspace".to_string()
-        } else if trimmed.starts_with('/') {
-            trimmed.to_string()
-        } else {
-            format!("/workspace/{trimmed}")
-        }
-    });
+    let cwd = match validate_guest_cwd(args.get("cwd").and_then(Value::as_str)) {
+        Ok(c) => c,
+        Err(e) => return ToolOutput::err(format!("{e}")),
+    };
 
     let timeout_secs = args
         .get("timeout_secs")
@@ -53,7 +48,7 @@ pub async fn run_exec(ctx: &ToolContext<'_>, args: &Value) -> ToolOutput {
     let (path_prepend, guest_env) = ctx.nix.snapshot_env().await;
     let opts = SandboxExecOptions {
         command: command.to_string(),
-        cwd: Some(cwd.unwrap_or_else(|| "/workspace".to_string())),
+        cwd: Some(cwd),
         env: guest_env,
         path_prepend,
         timeout_ms: timeout_secs * 1000,

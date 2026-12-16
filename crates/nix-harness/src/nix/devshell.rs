@@ -5,7 +5,10 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::process::Command;
+
+const DEVSHELL_EVAL_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DevShellEnv {
@@ -51,12 +54,30 @@ pub async fn load_workspace_devshell(workspace: &Path) -> Result<Option<DevShell
     }
 
     let flake_ref = format!("path:{}", workspace.display());
-    let output = Command::new("nix")
-        .args(["print-dev-env", "--json", &flake_ref])
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .with_context(|| format!("running nix print-dev-env for {flake_ref}"))?;
+    let output = match tokio::time::timeout(
+        DEVSHELL_EVAL_TIMEOUT,
+        Command::new("nix")
+            .args([
+                "print-dev-env",
+                "--no-accept-flake-config",
+                "--option",
+                "allow-import-from-derivation",
+                "false",
+                "--json",
+                &flake_ref,
+            ])
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    {
+        Ok(res) => res.with_context(|| format!("running nix print-dev-env for {flake_ref}"))?,
+        Err(_) => {
+            tracing::warn!(flake = %flake_ref, "timed out evaluating workspace devShell; continuing without it");
+            return Ok(None);
+        }
+    };
 
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);

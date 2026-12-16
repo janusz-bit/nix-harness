@@ -28,6 +28,7 @@ let
       allowed_packages = cfg.nixPolicy.allowedPackages;
       blocked_packages = cfg.nixPolicy.blockedPackages;
       auto_load_flake_devshell = cfg.nixPolicy.autoLoadFlakeDevShell;
+      allow_host_flake_check = cfg.nixPolicy.allowHostFlakeCheck;
     };
     agent = {
       max_turns = cfg.agent.maxTurns;
@@ -113,6 +114,11 @@ in
         type = lib.types.bool;
         default = true;
         description = "Automatically load the workspace flake.nix devShell environment into the guest.";
+      };
+      allowHostFlakeCheck = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Allow the agent to run `nix flake check` on the host against /workspace/flake.nix.";
       };
     };
 

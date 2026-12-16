@@ -1,4 +1,5 @@
 use crate::config::{NetworkMode, SandboxConfig};
+use crate::policy::{is_valid_env_entry, validate_guest_cwd};
 use crate::sandbox::nixos_container::run_bounded_command;
 use crate::sandbox::{
     find_in_path, resolve_nix_base_runtime, NixBaseRuntime, SandboxExecOptions, SandboxInfo,
@@ -103,10 +104,12 @@ impl BwrapSandbox {
         path_parts.push("/bin".to_string());
         let merged_path = path_parts.join(":");
 
-        let cwd = opts.cwd.unwrap_or_else(|| "/workspace".to_string());
+        let cwd = validate_guest_cwd(opts.cwd.as_deref())?;
 
         let mut cmd = Command::new(&self.bwrap_bin);
         cmd.arg("--unshare-all")
+            .arg("--cap-drop")
+            .arg("ALL")
             .arg("--die-with-parent")
             .arg("--new-session")
             .arg("--clearenv")
@@ -198,7 +201,7 @@ impl BwrapSandbox {
             .arg(&merged_path);
 
         for (k, v) in &opts.env {
-            if k != "PATH" {
+            if k != "PATH" && is_valid_env_entry(k, v) {
                 cmd.arg("--setenv").arg(k).arg(v);
             }
         }

@@ -5,7 +5,10 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::process::Command;
+
+const NIX_PROVISION_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProvisionedPackage {
@@ -81,12 +84,26 @@ pub async fn provision_single_package(
     let installable = format!("{}#{}", policy.nixpkgs_ref, attr.trim());
 
     // Step 1: Dry-run build cost check to prevent accidental multi-hour local compilations
-    let dry = Command::new("nix")
-        .args(["build", "--dry-run", "--no-link", &installable])
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .with_context(|| format!("running nix build --dry-run for {installable}"))?;
+    let dry = tokio::time::timeout(
+        NIX_PROVISION_TIMEOUT,
+        Command::new("nix")
+            .args([
+                "build",
+                "--no-accept-flake-config",
+                "--option",
+                "allow-import-from-derivation",
+                "false",
+                "--dry-run",
+                "--no-link",
+                &installable,
+            ])
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("nix build --dry-run timed out for {installable}"))?
+    .with_context(|| format!("running nix build --dry-run for {installable}"))?;
 
     let dry_stderr = String::from_utf8_lossy(&dry.stderr);
     if !dry.status.success() {
@@ -109,12 +126,30 @@ pub async fn provision_single_package(
         );
     }
 
-    // Step 2: Realize package(s) into host /nix/store (immediately visible RO inside guest!)
-    let build = Command::new("nix")
-        .args(["build", "--no-link", "--print-out-paths", &installable])
+    // Step 2: Realize package(s) into host /nix/store (immediately visible RO inside guest!).
+    // When max_local_builds == 0, also pass `--max-jobs 0 --builders ''` so the Nix daemon itself
+    // refuses any local compilation (eliminating dry-run/build TOCTOU).
+    let mut build_cmd = Command::new("nix");
+    build_cmd.args([
+        "build",
+        "--no-accept-flake-config",
+        "--option",
+        "allow-import-from-derivation",
+        "false",
+        "--no-link",
+        "--print-out-paths",
+    ]);
+    if policy.max_local_builds == 0 {
+        build_cmd.args(["--max-jobs", "0", "--builders", ""]);
+    }
+    build_cmd
+        .arg(&installable)
         .stdin(Stdio::null())
-        .output()
+        .kill_on_drop(true);
+
+    let build = tokio::time::timeout(NIX_PROVISION_TIMEOUT, build_cmd.output())
         .await
+        .map_err(|_| anyhow::anyhow!("nix build timed out for {installable}"))?
         .with_context(|| format!("running nix build for {installable}"))?;
 
     if !build.status.success() {

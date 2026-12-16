@@ -1,4 +1,5 @@
 use crate::config::{NetworkMode, SandboxConfig};
+use crate::policy::{is_valid_env_entry, validate_guest_cwd};
 use crate::sandbox::{
     find_in_path, resolve_nix_base_runtime, SandboxExecOptions, SandboxInfo,
 };
@@ -13,20 +14,17 @@ use tokio::process::Command;
 
 pub fn resolve_container_toplevel(cfg: &SandboxConfig) -> Option<PathBuf> {
     if let Some(p) = &cfg.container_toplevel {
-        if p.exists() {
+        if p.starts_with("/nix/store/") && p.exists() {
             return Some(p.clone());
         }
     }
     if let Ok(env_p) = std::env::var("NIX_HARNESS_CONTAINER_TOPLEVEL") {
         let p = PathBuf::from(env_p);
-        if p.exists() {
+        if p.starts_with("/nix/store/") && p.exists() {
             return Some(p);
         }
     }
-    let rel = PathBuf::from("./result-container");
-    if rel.exists() {
-        return Some(rel);
-    }
+    // Intentionally do NOT auto-load `./result-container` from an untrusted workspace.
     None
 }
 
@@ -168,7 +166,7 @@ impl NixosContainerSandbox {
         path_parts.push("/bin".to_string());
         let merged_path = path_parts.join(":");
 
-        let cwd = opts.cwd.unwrap_or_else(|| "/workspace".to_string());
+        let cwd = validate_guest_cwd(opts.cwd.as_deref())?;
 
         let mut cmd = Command::new(&self.nspawn_bin);
         cmd.arg("--quiet")
@@ -191,7 +189,7 @@ impl NixosContainerSandbox {
         }
 
         for (k, v) in &opts.env {
-            if k != "PATH" {
+            if k != "PATH" && is_valid_env_entry(k, v) {
                 cmd.arg(format!("--setenv={k}={v}"));
             }
         }

@@ -6,15 +6,20 @@ use nix_harness_protocol::{
     HostMessage, HostOp,
 };
 use serde::Deserialize;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
+
+/// Maximum NDJSON response line size accepted from the guest over virtio-serial (2 MiB).
+/// Prevents a compromised guest from exhausting host memory by sending an unbounded line.
+const MAX_GUEST_FRAME_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,12 +48,7 @@ pub fn resolve_microvm_image(cfg: &SandboxConfig) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    for rel in ["./result-microvm", "./result"] {
-        let p = PathBuf::from(rel);
-        if p.join("manifest.json").is_file() {
-            return Some(p);
-        }
-    }
+    // Intentionally do NOT auto-load `./result` or `./result-microvm` from an untrusted workspace.
     None
 }
 
@@ -69,7 +69,7 @@ pub fn resolve_guest_bin(cfg: &SandboxConfig, image_dir: Option<&Path>) -> Optio
             if let Ok(manifest) = serde_json::from_str::<MicroVmManifest>(&raw) {
                 if let Some(gb) = manifest.default_guest_bin {
                     let p = PathBuf::from(gb);
-                    if p.is_file() {
+                    if p.starts_with("/nix/store/") && p.is_file() {
                         return Some(p);
                     }
                 }
@@ -120,6 +120,13 @@ impl MicroVmSandbox {
             .with_context(|| format!("reading {}/manifest.json", image_dir.display()))?;
         let manifest: MicroVmManifest = serde_json::from_str(&manifest_raw)
             .context("parsing microVM manifest.json")?;
+        if !Path::new(&manifest.kernel).starts_with("/nix/store/")
+            || !Path::new(&manifest.initrd).starts_with("/nix/store/")
+        {
+            bail!(
+                "Security invariant violated: microVM kernel and initrd in manifest.json must reside inside /nix/store/"
+            );
+        }
 
         let guest_bin = resolve_guest_bin(cfg, Some(&image_dir)).ok_or_else(|| {
             anyhow!(
@@ -142,6 +149,8 @@ impl MicroVmSandbox {
             .prefix("nix-harness-vm-")
             .tempdir()
             .context("creating microVM runtime tempdir")?;
+        std::fs::set_permissions(runtime_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .context("setting 0700 permissions on microVM runtime tempdir")?;
 
         let nixstore_sock = runtime_dir.path().join("nixstore.sock");
         let workspace_sock = runtime_dir.path().join("workspace.sock");
@@ -436,19 +445,20 @@ impl MicroVmSandbox {
 
         // Host-side safety deadline slightly beyond the guest's own process-group timeout
         let host_deadline = Duration::from_millis(opts.timeout_ms.saturating_add(10_000));
-        let mut line = String::new();
         loop {
-            line.clear();
-            let read_res =
-                tokio::time::timeout(host_deadline, chan.reader.read_line(&mut line)).await;
+            let read_res = tokio::time::timeout(
+                host_deadline,
+                read_line_bounded(&mut chan.reader, MAX_GUEST_FRAME_BYTES),
+            )
+            .await;
             match read_res {
-                Ok(Ok(0)) => {
+                Ok(Ok(None)) => {
                     bail!(
                         "microVM control channel closed unexpectedly. Console tail:\n{}",
                         read_log_tail(&self.console_log, 30)
                     );
                 }
-                Ok(Ok(_)) => {
+                Ok(Ok(Some(line))) => {
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
                         continue;
@@ -528,6 +538,8 @@ async fn spawn_virtiofsd(
         .arg(shared_dir)
         .arg("--sandbox")
         .arg("none")
+        .arg("--seccomp")
+        .arg("kill")
         .arg("--cache")
         .arg("auto")
         .arg("--inode-file-handles=never");
@@ -606,7 +618,6 @@ async fn connect_and_handshake(
 
     // Send periodic Ping until the guest daemon boots and responds with Ready or Pong.
     let mut ping_id: u64 = 1;
-    let mut line = String::new();
     loop {
         if let Ok(Some(status)) = qemu.try_wait() {
             bail!("QEMU exited before guest became ready (status {status})");
@@ -623,12 +634,16 @@ async fn connect_and_handshake(
         let _ = write_half.write_all(ping.as_bytes()).await;
         let _ = write_half.flush().await;
 
-        line.clear();
-        match tokio::time::timeout(Duration::from_millis(250), reader.read_line(&mut line)).await {
-            Ok(Ok(0)) => {
+        match tokio::time::timeout(
+            Duration::from_millis(250),
+            read_line_bounded(&mut reader, 64 * 1024),
+        )
+        .await
+        {
+            Ok(Ok(None)) => {
                 bail!("virtio-serial EOF during boot handshake");
             }
-            Ok(Ok(_)) => {
+            Ok(Ok(Some(line))) => {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -654,6 +669,22 @@ async fn connect_and_handshake(
             }
         }
     }
+}
+
+async fn read_line_bounded<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    let n = limited.read_until(b'\n', &mut buf).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        bail!("guest frame exceeded maximum allowed size ({max_bytes} bytes)");
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
 fn read_log_tail(path: &Path, lines: usize) -> String {

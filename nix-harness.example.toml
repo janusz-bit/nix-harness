@@ -1,5 +1,7 @@
 # Example configuration for nix-harness
-# Loaded automatically from /etc/nix-harness/config.toml (NixOS module) or ./nix-harness.toml
+# Auto-loaded strictly from trusted host paths:
+#   /etc/nix-harness/config.toml (NixOS module) and ~/.config/nix-harness/config.toml
+# Workspace-local configs require explicit `--config ./nix-harness.toml`.
 
 [provider]
 # "openai" (works with OpenAI, Ollama, OpenRouter, vLLM), "anthropic", or "gemini"
@@ -35,6 +37,8 @@ auto_load_flake_devshell = true
 # Packages to pre-provision before Turn 1
 initial_packages = []
 allow_impure_eval = false
+# Disabled by default so an agent cannot evaluate untrusted modifications to /workspace/flake.nix on the host
+allow_host_flake_check = false
 
 [agent]
 max_turns = 24

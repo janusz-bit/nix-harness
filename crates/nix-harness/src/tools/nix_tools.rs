@@ -121,7 +121,7 @@ pub async fn run_nix_verify(ctx: &ToolContext<'_>, args: &Value) -> ToolOutput {
     match mode {
         "flake_check" | "flake_check_no_build" => {
             let no_build = mode == "flake_check_no_build";
-            match nix_flake_check(ctx.workspace, no_build).await {
+            match nix_flake_check(ctx.workspace, no_build, ctx.nix.policy()).await {
                 Ok(res) => {
                     let text = serde_json::to_string_pretty(&res)
                         .unwrap_or_else(|_| format!("{res:?}"));
@@ -130,7 +130,7 @@ pub async fn run_nix_verify(ctx: &ToolContext<'_>, args: &Value) -> ToolOutput {
                         is_error: !res.passed,
                     }
                 }
-                Err(e) => ToolOutput::err(format!("nix flake check failed: {e:#}")),
+                Err(e) => ToolOutput::err(format!("nix flake check denied/failed: {e:#}")),
             }
         }
         "sandbox_cmd" => {

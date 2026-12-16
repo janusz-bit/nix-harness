@@ -154,6 +154,10 @@ pub struct NixPolicyConfig {
     pub auto_load_flake_devshell: bool,
     pub initial_packages: Vec<String>,
     pub allow_impure_eval: bool,
+    /// Allow the agent to trigger `nix flake check` on the host against `/workspace/flake.nix`.
+    /// Disabled by default so a prompt-injected agent cannot cause host-side Nix evaluation/fetches
+    /// of untrusted modifications to `flake.nix`.
+    pub allow_host_flake_check: bool,
 }
 
 impl Default for NixPolicyConfig {
@@ -170,6 +174,7 @@ impl Default for NixPolicyConfig {
             auto_load_flake_devshell: true,
             initial_packages: Vec::new(),
             allow_impure_eval: false,
+            allow_host_flake_check: false,
         }
     }
 }
@@ -203,12 +208,16 @@ impl Default for AgentConfig {
 }
 
 impl HarnessConfig {
-    /// Load layered configuration:
+    /// Load configuration strictly from trusted host paths:
     /// 1. Built-in defaults
     /// 2. System NixOS module config (`/etc/nix-harness/config.toml`) if present
-    /// 3. Workspace `./nix-harness.toml` if present
+    /// 3. User XDG config (`$XDG_CONFIG_HOME/nix-harness/config.toml` or `~/.config/nix-harness/config.toml`)
     /// 4. Explicit `--config <path>` if provided
-    pub fn load(workspace: &Path, explicit: Option<&Path>) -> Result<Self> {
+    ///
+    /// Untrusted workspace `./nix-harness.toml` files are intentionally NOT auto-loaded so
+    /// cloning an untrusted repository cannot hijack `provider.base_url` (API key exfiltration),
+    /// weaken Nix policy, or override `guest_bin` / network isolation.
+    pub fn load(_workspace: &Path, explicit: Option<&Path>) -> Result<Self> {
         let candidates: Vec<PathBuf> = if let Some(p) = explicit {
             vec![p.to_path_buf()]
         } else {
@@ -217,9 +226,14 @@ impl HarnessConfig {
             if sys.is_file() {
                 list.push(sys);
             }
-            let local = workspace.join("nix-harness.toml");
-            if local.is_file() {
-                list.push(local);
+            let user_cfg = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+                .map(|d| d.join("nix-harness/config.toml"));
+            if let Some(uc) = user_cfg {
+                if uc.is_file() {
+                    list.push(uc);
+                }
             }
             list
         };
