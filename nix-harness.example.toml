@@ -1,0 +1,47 @@
+# Example configuration for nix-harness
+# Loaded automatically from /etc/nix-harness/config.toml (NixOS module) or ./nix-harness.toml
+
+[provider]
+# "openai" (works with OpenAI, Ollama, OpenRouter, vLLM), "anthropic", or "gemini"
+kind = "openai"
+model = "mimo-v2.6:latest"
+# For local Ollama:
+base_url = "http://127.0.0.1:11434/v1"
+# Optional custom env var holding the API key (defaults: OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY)
+# api_key_env = "OPENROUTER_API_KEY"
+max_tokens = 4096
+temperature = 0.1
+timeout_secs = 180
+
+[sandbox]
+# "auto" (prefers KVM MicroVM -> NixOS Container -> Bubblewrap), "microvm", "nixos-container", or "bwrap"
+backend = "auto"
+memory_mb = 1024
+vcpus = 2
+# "none" (air-gapped by default), "slirp", or "passt"
+network = "none"
+boot_timeout_secs = 20
+
+[nix]
+# Flake reference used when the agent calls `nix_provision`
+nixpkgs_ref = "nixpkgs"
+# Maximum local derivation builds allowed on cache miss (0 = binary cache only!)
+max_local_builds = 0
+# Optional strict allowlist (empty = allow any non-blocked nixpkgs attribute)
+allowed_packages = []
+blocked_packages = ["sudo", "su", "doas"]
+# Automatically inject workspace `flake.nix` devShell PATH & toolchain vars into the sandbox
+auto_load_flake_devshell = true
+# Packages to pre-provision before Turn 1
+initial_packages = []
+allow_impure_eval = false
+
+[agent]
+max_turns = 24
+max_tool_calls_per_turn = 12
+command_timeout_secs = 120
+max_output_bytes = 65536
+# Optional verification command run by `nix_verify` or enforced before completion
+# verify_cmd = "cargo test"
+require_verify_before_finish = false
+sessions_dir = ".nix-harness/sessions"

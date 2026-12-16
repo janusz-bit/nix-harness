@@ -1,0 +1,6 @@
+/target
+/result
+/result-*
+/.nix-harness
+*.log
+.DS_Store

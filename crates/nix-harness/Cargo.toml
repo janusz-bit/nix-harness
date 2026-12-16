@@ -1,0 +1,32 @@
+[package]
+name = "nix-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "nix_harness"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nix-harness"
+path = "src/main.rs"
+
+[dependencies]
+nix-harness-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+clap.workspace = true
+toml.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+regex.workspace = true
+walkdir.workspace = true
+tempfile.workspace = true
+libc.workspace = true
